@@ -152,7 +152,6 @@ class TorchClassifier:
             logits = self.net(x)
             cls, p = softmax_top1(logits)
             if p < CLASSIFIER_THRESHOLD:
-                # TODO: debug. print("cls", cls)
                 return -1, p
             digits.append(cls)
             confs.append(p)
