@@ -2,6 +2,7 @@
 from __future__ import annotations
 from typing import Dict, List, Optional, Tuple
 
+import re
 import cv2
 import numpy as np
 from PIL import Image
@@ -78,6 +79,54 @@ def _failure_band_xyxy(
     return (x1, y1, x2, y2)
 
 
+def _parse_failure_from_text(text: str) -> Optional[int]:
+    """
+    Prefer `N%` in the text; else any plausible 0..100 integer.
+    """
+    if not text:
+        return None
+
+    low = text.lower()
+
+    # Normalize confusable characters
+    trans = str.maketrans({
+        'O': '0', 'o': '0',
+        'I': '1', 'l': '1', '|': '1', '!': '1',
+        'S': '5', 's': '5',
+        'B': '8',
+        'Z': '2', 'z': '2',
+        'g': '9', 'q': '9',
+        # common stray chars:
+        '—': '-', '–': '-', '•': ' ',
+    })
+    norm = low.translate(trans)
+
+    # Remove known words (keep % so regex can catch N%)
+    norm = re.sub(r'(failure|fa1lure|faiiure|falure|fail|risk|chance|chanc|risl|ris1k)', ' ', norm)
+
+    # Keep only digits, %, spaces
+    keep = re.sub(r'[^0-9% ]+', ' ', norm)
+    keep = re.sub(r'\s+', ' ', keep).strip()
+
+    # 1) look for "NN%"
+    m = re.search(r'(\d{1,3})\s*%', keep)
+    if m:
+        try:
+            n = int(m.group(1))
+            if 0 <= n <= 100:
+                return n
+        except Exception:
+            pass
+
+    # 2) otherwise: first plausible 0..100 number
+    nums = [int(x) for x in re.findall(r'\b(\d{1,3})\b', keep)]
+    for n in nums:
+        if 0 <= n <= 100:
+            return n
+
+    return None
+
+
 def extract_failure_pct_for_tile(
     left_img: Image.Image,
     objs: List[Dict],
@@ -86,54 +135,10 @@ def extract_failure_pct_for_tile(
     conf_btn_min: float = 0.65,
     conf_stats_min: float = 0.50,
 ) -> int:
-    # TODO
-    #  def _parse_failure_from_text(text: str) -> Optional[int]:
-    #     """
-    #     Prefer `N%` in the text; else any plausible 0..100 integer.
-    #     """
-    #     if not text:
-    #         return None
-
-    #     low = text.lower()
-
-    #     # Normalize confusable characters
-    #     trans = str.maketrans({
-    #         'O': '0', 'o': '0',
-    #         'I': '1', 'l': '1', '|': '1', '!': '1',
-    #         'S': '5', 's': '5',
-    #         'B': '8',
-    #         'Z': '2', 'z': '2',
-    #         'g': '9', 'q': '9',
-    #         # common stray chars:
-    #         '—': '-', '–': '-', '•': ' ',
-    #     })
-    #     norm = low.translate(trans)
-
-    #     # Remove known words (keep % so regex can catch N%)
-    #     norm = re.sub(r'(failure|fa1lure|faiiure|falure|fail|risk|chance|chanc|risl|ris1k)', ' ', norm)
-
-    #     # Keep only digits, %, spaces
-    #     keep = re.sub(r'[^0-9% ]+', ' ', norm)
-    #     keep = re.sub(r'\s+', ' ', keep).strip()
-
-    #     # 1) look for "NN%"
-    #     m = re.search(r'(\d{1,3})\s*%', keep)
-    #     if m:
-    #         try:
-    #             n = int(m.group(1))
-    #             if 0 <= n <= 100:
-    #                 return n
-    #         except Exception:
-    #             pass
-
-    #     # 2) otherwise: first plausible 0..100 number
-    #     nums = [int(x) for x in re.findall(r'\b(\d{1,3})\b', keep)]
-    #     for n in nums:
-    #         if 0 <= n <= 100:
-    #             return n
-
-    #     return None
-
+    """
+    Extract the failure percentage from a training tile using OCR.
+    Returns -1 if unable to parse a valid percentage.
+    """
     tile_c = _center(tile_xyxy)
     btn = _nearest_detection(objs, "training_button", tile_c, conf_min=conf_btn_min)
     stats = _nearest_detection(objs, "ui_stats", tile_c, conf_min=conf_stats_min)
@@ -161,56 +166,12 @@ def extract_failure_pct_for_tile(
         band_bgr = band_bgr[:, cut : Wb - cut]
 
     # ---- OCR on COLOR (BGR) ----
-    ocr_text_split = ocr.text(band_bgr, joiner="|").split("|")
+    ocr_text = ocr.text(band_bgr, joiner=" ")
 
-    if len(ocr_text_split) > 1:
-        if "%" in ocr_text_split[0]:
-            swap = ocr_text_split[0]
-            ocr_text_split[0] = ocr_text_split[1]
-            ocr_text_split[1] = swap
-
-        val = " ".join(ocr_text_split[1:])
-    else:
-        val = ocr_text_split[-1]
-
-    val = (
-        val.replace("%", "")
-        .strip()
-        .lower()
-        .split("lure")[-1]
-        .strip()
-        .split("ure")[-1]
-        .strip()
-        .split("re")[-1]
-        .strip()
-        .split("e")[-1]
-        .strip()
-        .replace("f", "")
-        .replace("failure", "")
-    )
-    if val == "":
-        val = (
-            " ".join(ocr_text_split)
-            .replace("%", "")
-            .strip()
-            .lower()
-            .split("lure")[-1]
-            .strip()
-            .split("ure")[-1]
-            .strip()
-            .split("re")[-1]
-            .strip()
-            .split("e")[-1]
-            .strip()
-            .replace("f", "")
-            .replace("failure", "")
-        )
-    val = val.replace(" ", "")
-    try:
-        val = int(val)
-        if val < 0 or val > 100:
-            return -1
-    except Exception as e:
-        logger_uma.warning(f"Failure is not a number: {val}. {e}")
+    # Parse the OCR text to extract failure percentage
+    result = _parse_failure_from_text(ocr_text)
+    if result is None:
+        logger_uma.warning(f"[failure] Could not parse failure percentage from OCR text: '{ocr_text}'")
         return -1
-    return val
+
+    return result
